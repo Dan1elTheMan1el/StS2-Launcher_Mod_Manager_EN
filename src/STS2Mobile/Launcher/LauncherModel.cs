@@ -234,8 +234,8 @@ public class LauncherModel : IDisposable
     // issue #59 — opportunistic rolling refresh-token renewal, fired
     // fire-and-forget (`_ = ...`) right after a connection has successfully
     // logged on (Connect()/LoginAsync()), so it can never delay or affect
-    // the outcome of the login/connect flow itself — "기존 성공 경로는 손대지
-    // 않는다". Deliberately NOT wired into EnsureConnectedAsync (download/
+    // the outcome of the login/connect flow itself — "Do not touch the existing
+    // success path". Deliberately NOT wired into EnsureConnectedAsync (download/
     // update-check path): once per app-session connect is enough: repeating
     // this on every download/update check would be redundant RPC traffic for
     // no added benefit (a renewal that already landed this session makes the
@@ -345,9 +345,9 @@ public class LauncherModel : IDisposable
     }
 
     // Reads the just-downloaded release_info.json and writes a CacheStamp.
-    // v0.3.18 cleanup: sentinel/.godot rebuild 흐름 제거 후 stamp 는 메타데이터
-    // (진단/향후 재활용) 로만 유지. 실제 issue #5 fix 는 GodotApp.setupAssemblies
-    // 의 BCL/game-dll size+mtime 비교로 자동 동기화됨.
+    // v0.3.18 cleanup: after removing sentinel/.godot rebuild flow, stamp is kept only as metadata
+    // (diagnostics/future reuse). Actual issue #5 fix is automatically synchronized via
+    // GodotApp.setupAssemblies' BCL/game-dll size+mtime comparison.
     private void WriteCacheStampAfterDownload(string branch, string buildId)
     {
         string commit = "";
