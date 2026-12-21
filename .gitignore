@@ -55,3 +55,6 @@ patchnotes.md
 
 # user_file
 .userfile/
+
+# CI: private build inputs checkout (scripts/ci/setup_private_deps.sh)
+_private/

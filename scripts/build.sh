@@ -2,19 +2,29 @@
 set -euo pipefail
 
 NO_BUMP=false
-if [[ "${1:-}" == "--no-bump" ]]; then
-    NO_BUMP=true
-fi
+NO_FORMAT=false
+for arg in "$@"; do
+    case "$arg" in
+        --no-bump) NO_BUMP=true ;;
+        --no-format) NO_FORMAT=true ;;   # CI: don't reformat the checkout
+    esac
+done
+
+# Override for CI, e.g. GRADLE_TASK=assembleMonoRelease
+GRADLE_TASK="${GRADLE_TASK:-assembleMonoDebug}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PATCHER_DIR="$ROOT/src/STS2Mobile"
 BUILD_DIR="$ROOT/android"
 GRADLE_PROPS="$BUILD_DIR/gradle.properties"
-APK_DIR="$BUILD_DIR/build/outputs/apk/mono/debug"
+VARIANT_DIR="$(echo "${GRADLE_TASK#assembleMono}" | tr '[:upper:]' '[:lower:]')"
+APK_DIR="$BUILD_DIR/build/outputs/apk/mono/$VARIANT_DIR"
 
 # 1. Format
-echo "Formatting C# code..."
-~/.dotnet/tools/csharpier format "$PATCHER_DIR"
+if [ "$NO_FORMAT" = false ]; then
+    echo "Formatting C# code..."
+    ~/.dotnet/tools/csharpier format "$PATCHER_DIR"
+fi
 
 # 2. Build patcher
 echo "Building patcher..."
@@ -61,6 +71,6 @@ fi
 # 4. Build APK
 echo "Building APK..."
 cd "$BUILD_DIR"
-./gradlew assembleMonoDebug
+./gradlew $GRADLE_TASK ${GRADLE_ARGS:-}
 
 echo "Done: $APK_DIR/StS2Launcher-v$NEW_NAME.apk"

@@ -18,6 +18,18 @@ permissions:
 jobs:
   translate:
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.commit.outputs.changed }}
+      published: ${{ steps.publish.outcome == 'success' }}
+      source_ref: ${{ steps.ref.outputs.ref }}
+      release_tag: "${{ steps.ref.outputs.ref }}-en"
+      release_url: ${{ steps.publish.outputs.url }}
+      # What the build job compiles: the translated branch if anything was
+      # translated, otherwise the original ref.
+      build_ref: >-
+        ${{ steps.commit.outputs.changed == 'true'
+            && format('translate/{0}', steps.ref.outputs.ref)
+            || steps.ref.outputs.ref }}
     steps:
       - name: Determine ref
         id: ref
@@ -85,24 +97,6 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      # ------------------------------------------------------------------
-      # BUILD STAGE (placeholder)
-      #
-      # This is where `bash scripts/build.sh` would run to produce the APK.
-      # It's stubbed out because the upstream build needs binaries that
-      # aren't in this repo and can't be redistributed (custom Godot
-      # engine build, FMOD SDK, Spine runtime, and the game's own files
-      # from Steam). Once you have those available to a runner — either a
-      # self-hosted runner with them pre-installed, or private storage the
-      # job can fetch with a secret — replace this step with the real
-      # build invocation, upload the APK as a release asset here, and you
-      # can drop the manual finish_release.py step entirely.
-      # ------------------------------------------------------------------
-      - name: Build (not yet configured)
-        run: |
-          echo "Build stage is not configured — see comments in this workflow file."
-          echo "Publishing a translated pre-release; attach the APK with scripts/finish_release.py."
-
       - name: Publish translated pre-release
         if: steps.commit.outputs.changed == 'true' || github.event_name == 'release'
         id: publish
@@ -112,9 +106,8 @@ jobs:
           name: "[NEEDS BUILD] ${{ steps.ref.outputs.ref }}${{ steps.notes.outputs.title && format(' — {0}', steps.notes.outputs.title) || '' }}"
           body_path: translated_notes.md
           # prerelease keeps this out of "latest" so update-watchers like
-          # Obtainium (which ignores prereleases by default) don't try to
-          # offer it to anyone until an APK is actually attached and
-          # finish_release.py flips this flag off.
+          # Obtainium (which ignores prereleases by default) don't offer it
+          # until the build job has attached the APK and flipped this off.
           prerelease: true
           target_commitish: >-
             ${{ steps.commit.outputs.changed == 'true'
@@ -123,12 +116,54 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  # Builds the APK from the translated branch, attaches it to the <tag>-en
+  # release and flips it out of prerelease (replaces finish_release.py).
+  build:
+    needs: translate
+    if: needs.translate.outputs.published == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.translate.outputs.build_ref }}
+      release_tag: ${{ needs.translate.outputs.release_tag }}
+    secrets: inherit
+
+  # Same as the tail of finish_release.py: merge translate/<tag> into main and
+  # delete the branch. Only runs after a successful build + publish.
+  merge-translation:
+    needs: [translate, build]
+    if: needs.translate.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Merge translate branch into main
+        env:
+          BRANCH: translate/${{ needs.translate.outputs.source_ref }}
+        run: |
+          git config user.name "translation-bot"
+          git config user.email "translation-bot@users.noreply.github.com"
+          git fetch origin "$BRANCH"
+          if git merge "origin/$BRANCH" --no-ff -m "Merge translation branch $BRANCH"; then
+            git push origin main
+            git push origin --delete "$BRANCH"
+          else
+            git merge --abort || true
+            echo "::warning title=Merge conflict::$BRANCH could not be merged into main automatically. Merge it by hand; the release itself is already published."
+          fi
+
+  notify:
+    needs: [translate, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
       - name: Notify Discord
-        if: steps.publish.outcome == 'success'
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          RELEASE_URL: ${{ steps.publish.outputs.url }}
-          RELEASE_TAG: "${{ steps.ref.outputs.ref }}-en"
-          SOURCE_TAG: ${{ steps.ref.outputs.ref }}
-        run: |
-          python3 scripts/notify_discord.py
+          RELEASE_URL: ${{ needs.translate.outputs.release_url }}
+          RELEASE_TAG: ${{ needs.translate.outputs.release_tag }}
+          SOURCE_TAG: ${{ needs.translate.outputs.source_ref }}
+        run: python3 scripts/notify_discord.py

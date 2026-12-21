@@ -137,6 +137,8 @@ docs/                      # User guide (Korean) + images
 
 ### Building
 
+**On GitHub Actions:** see [docs/CI_BUILD.md](docs/CI_BUILD.md). Every push to `main` builds an APK. Publishing a release translates, builds and publishes it automatically. The two non-redistributable inputs (`sts2.dll`, `fmod.jar`) come from a private repo. Set it up once with `scripts/ci/setup_private_deps.sh`.
+
 > **Note**: the build requires binaries that are not in this repository. The custom Godot engine is based on [godotengine/godot](https://github.com/godotengine/godot) and Harmony on [Ekyso/Harmony](https://github.com/Ekyso/Harmony) (compiled for .NET 9) — see the upstream project for engine details. FMOD and Spine cannot be redistributed for licensing reasons; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ```bash

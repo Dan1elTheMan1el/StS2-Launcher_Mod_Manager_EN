@@ -1,0 +1,182 @@
+name: Build APK
+
+# Builds the launcher APK on a stock GitHub runner.
+#
+# Public binaries are fetched by scripts/ci/prepare_build_env.py. The two files
+# that can't be public (the game's sts2.dll and FMOD's fmod.jar) come from a
+# PRIVATE companion repo checked out with a read-only deploy key. One-time
+# setup: run scripts/ci/setup_private_deps.sh on your machine. See
+# docs/CI_BUILD.md.
+#
+# Secrets used:
+#   PRIVATE_DEPS_SSH_KEY       deploy key for the private deps repo (required)
+#   SIGNING_KEYSTORE_BASE64    base64 keystore used to sign the APK
+#   SIGNING_KEYSTORE_PASSWORD  default "android"
+#   SIGNING_KEY_ALIAS          default "androiddebugkey"
+# Repository variable (optional):
+#   PRIVATE_DEPS_REPO          default <owner>/sts2-build-private
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch / tag / SHA to build (blank = the branch selected above)"
+        required: false
+      release_tag:
+        description: "Optional: attach the APK to this existing release and publish it"
+        required: false
+      variant:
+        description: "Build variant"
+        type: choice
+        options: [release, debug]
+        default: release
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: false
+      release_tag:
+        type: string
+        required: false
+      variant:
+        type: string
+        required: false
+        default: release
+    outputs:
+      apk_name:
+        description: "File name of the built APK"
+        value: ${{ jobs.build.outputs.apk_name }}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      apk_name: ${{ steps.apk.outputs.name }}
+    env:
+      VARIANT: ${{ inputs.variant || 'release' }}
+      PRIVATE_DEPS_REPO: ${{ vars.PRIVATE_DEPS_REPO || format('{0}/sts2-build-private', github.repository_owner) }}
+      GODOT_VERSION: "4.5.1"
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Check private deps are configured
+        env:
+          HAS_KEY: ${{ secrets.PRIVATE_DEPS_SSH_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "::error title=Private deps not configured::Secret PRIVATE_DEPS_SSH_KEY is missing. Run scripts/ci/setup_private_deps.sh once (see docs/CI_BUILD.md)."
+            exit 1
+          fi
+
+      - name: Checkout private deps (sts2.dll, fmod.jar)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_DEPS_REPO }}
+          ssh-key: ${{ secrets.PRIVATE_DEPS_SSH_KEY }}
+          path: _private
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python deps
+        run: pip install androguard==4.1.4
+
+      - name: Cache downloaded build deps
+        uses: actions/cache@v4
+        with:
+          path: .deps-cache
+          key: deps-godot${{ env.GODOT_VERSION }}-${{ hashFiles('android/gradle.properties') }}
+          restore-keys: deps-godot${{ env.GODOT_VERSION }}-
+
+      - name: Prepare build environment
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PRIVATE_DEPS_DIR: _private
+        run: python3 scripts/ci/prepare_build_env.py
+
+      - name: Set up signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        run: |
+          KS="$RUNNER_TEMP/signing.keystore"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$KS"
+          else
+            echo "::warning title=Throwaway signing key::SIGNING_KEYSTORE_BASE64 is not set, so this APK is signed with a random key and will NOT install over existing installs."
+            keytool -genkeypair -keystore "$KS" -alias androiddebugkey \
+              -storepass android -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        env:
+          GRADLE_TASK: ${{ env.VARIANT == 'debug' && 'assembleMonoDebug' || 'assembleMonoRelease' }}
+          # ORG_GRADLE_PROJECT_* env vars override android/gradle.properties.
+          ORG_GRADLE_PROJECT_release_keystore_file: ${{ env.KEYSTORE_PATH }}
+          ORG_GRADLE_PROJECT_release_keystore_password: ${{ secrets.SIGNING_KEYSTORE_PASSWORD || 'android' }}
+          ORG_GRADLE_PROJECT_release_keystore_alias: ${{ secrets.SIGNING_KEY_ALIAS || 'androiddebugkey' }}
+          ORG_GRADLE_PROJECT_debug_keystore_file: ${{ env.KEYSTORE_PATH }}
+          ORG_GRADLE_PROJECT_debug_keystore_password: ${{ secrets.SIGNING_KEYSTORE_PASSWORD || 'android' }}
+          ORG_GRADLE_PROJECT_debug_keystore_alias: ${{ secrets.SIGNING_KEY_ALIAS || 'androiddebugkey' }}
+        run: bash scripts/build.sh --no-bump --no-format
+
+      - name: Locate and verify APK
+        id: apk
+        run: |
+          APK=$(ls android/build/outputs/apk/mono/*/StS2Launcher-v*.apk | head -1)
+          [ -f "$APK" ] || { echo "::error::No APK produced"; exit 1; }
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner
+          "$APKSIGNER" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)"
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$APK")" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Built \`$(basename "$APK")\` ($VARIANT) from \`$(git rev-parse --short HEAD)\`"
+            echo '```'
+            "$APKSIGNER" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.apk.outputs.name }}-${{ steps.apk.outputs.short_sha }}
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+
+      - name: Attach to release and publish
+        if: ${{ inputs.release_tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          APK: ${{ steps.apk.outputs.path }}
+        run: |
+          gh release upload "$TAG" "$APK" --clobber -R "$GITHUB_REPOSITORY"
+          NAME=$(gh release view "$TAG" --json name -q .name -R "$GITHUB_REPOSITORY")
+          NAME="${NAME#\[NEEDS BUILD\] }"
+          gh release edit "$TAG" --prerelease=false --latest --title "$NAME" -R "$GITHUB_REPOSITORY"
+          echo "Published $TAG with $(basename "$APK")" >> "$GITHUB_STEP_SUMMARY"
