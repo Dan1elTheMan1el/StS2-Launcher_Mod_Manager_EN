@@ -1,0 +1,110 @@
+name: Sync upstream release
+
+# Checks iunius612/StS2-Launcher_Mod_Manager for a new full release. If this
+# fork hasn't published it yet: merge it into main, then translate, build and
+# publish it under the same tag. A failed attempt is retried on the next run.
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to release (blank = latest upstream release)"
+        required: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: iunius612/StS2-Launcher_Mod_Manager
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Check for an unpublished upstream release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$WANT_TAG" ]; then
+            URL="repos/$UPSTREAM_REPO/releases/tags/$WANT_TAG"
+          else
+            URL="repos/$UPSTREAM_REPO/releases/latest"
+          fi
+          gh api "$URL" > "$RUNNER_TEMP/upstream.json"
+          TAG=$(jq -r .tag_name "$RUNNER_TEMP/upstream.json")
+          [[ "$TAG" =~ ^v[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::Unexpected upstream tag: $TAG"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          # Published = a non-prerelease here, with an APK attached.
+          DONE=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq \
+            ".[] | select(.tag_name == \"$TAG\" and .prerelease == false and .draft == false)
+                 | .assets[].name | select(endswith(\".apk\"))")
+          HAS_APK=$(jq '[.assets[].name | select(endswith(".apk"))] | length' "$RUNNER_TEMP/upstream.json")
+          if [ -n "$DONE" ]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "$TAG is already published here." | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [ "$HAS_APK" = 0 ]; then
+            # The build takes the native libs from upstream's APK.
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "Upstream $TAG has no APK yet; trying again next run." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "Releasing upstream $TAG." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # GitHub pauses schedules in public repos after 60 days without activity.
+      - name: Keep the schedule enabled
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sync-upstream.yml/enable"
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.needed == 'true'
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream into main
+        if: steps.check.outputs.needed == 'true'
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+        run: bash scripts/ci/merge_upstream.sh "$TAG"
+
+      - name: Push main
+        if: steps.check.outputs.needed == 'true'
+        run: git push origin HEAD:main
+
+      - name: Notify Discord on failure
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TAG: ${{ steps.check.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$DISCORD_WEBHOOK_URL" ] || exit 0
+          jq -n --arg c "**Upstream sync failed** ${TAG:-(checking for releases)}: $RUN_URL" '{content: $c}' \
+            | curl -sS -H 'Content-Type: application/json' -d @- "$DISCORD_WEBHOOK_URL" || true
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.needed == 'true'
+    uses: ./.github/workflows/translate-and-release.yml
+    with:
+      tag: ${{ needs.sync.outputs.tag }}
+      ref: main
+      release_tag: ${{ needs.sync.outputs.tag }}
+      upstream_repo: iunius612/StS2-Launcher_Mod_Manager
+    secrets: inherit

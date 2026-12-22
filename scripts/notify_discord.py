@@ -2,8 +2,8 @@
 """
 notify_discord.py
 
-Posts a Discord webhook message pointing at a translated pre-release,
-telling you to pull, build, and attach the APK. Reads everything from
+Posts a Discord webhook message saying whether a translated release was
+built and published, or at which stage it failed. Reads everything from
 environment variables so the workflow never has to interpolate untrusted
 release text (title/notes) directly into a shell command.
 
@@ -12,6 +12,9 @@ Required env vars:
     RELEASE_URL           HTML URL of the translated GitHub release
     RELEASE_TAG           Tag of the translated release (e.g. v1.2.3-en)
     SOURCE_TAG            Tag of the original (untranslated) release
+    TRANSLATE_RESULT      Result of the translate job
+    BUILD_RESULT          Result of the build job
+    RUN_URL               URL of the workflow run
 
 Exits 0 even on failure to notify — a missing/broken webhook shouldn't
 fail the whole workflow run, it just means you won't get pinged.
@@ -33,13 +36,17 @@ def main() -> int:
     release_tag = os.environ.get("RELEASE_TAG", "")
     source_tag = os.environ.get("SOURCE_TAG", "")
 
-    content = (
-        f"**Translated release ready: `{release_tag}`** (from `{source_tag}`)\n"
-        f"{release_url}\n\n"
-        f"Pull the `translate/{source_tag}` branch, build, and attach the APK. "
-        f"You can do all of that in one step with:\n"
-        f"```\npython3 scripts/finish_release.py {source_tag}\n```"
-    )
+    translated = os.environ.get("TRANSLATE_RESULT", "")
+    built = os.environ.get("BUILD_RESULT", "")
+    run_url = os.environ.get("RUN_URL", "")
+
+    if built == "success":
+        content = f"**Released `{release_tag}`** with APK attached\n{release_url}"
+    elif translated == "success" and built == "skipped":
+        content = f"`{source_tag}`: nothing to translate, no release made\n{run_url}"
+    else:
+        stage = "build" if translated == "success" else "translation"
+        content = f"**Release of `{source_tag}` failed** during {stage}\n{run_url}"
 
     body = json.dumps({"content": content}).encode("utf-8")
     req = urllib.request.Request(

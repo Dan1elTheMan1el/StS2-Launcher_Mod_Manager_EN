@@ -311,6 +311,10 @@ def main() -> int:
              "the RELEASE_BODY / RELEASE_NAME env vars and write "
              "translated_notes.md / translated_title.txt",
     )
+    parser.add_argument(
+        "--strict", action="store_true",
+        help="Exit non-zero if the API key is missing or any file couldn't be translated",
+    )
     parser.add_argument("--notes-out", default="translated_notes.md")
     parser.add_argument("--title-out", default="translated_title.txt")
     args = parser.parse_args()
@@ -320,7 +324,7 @@ def main() -> int:
     if not args.api_key and not (args.dry_run and not args.translate_release):
         print("No API key provided (set GEMINI_API_KEY or pass --api-key). "
               "Skipping translation for this run.", file=sys.stderr)
-        return 0
+        return 1 if args.strict else 0
 
     if args.translate_release:
         return translate_release_notes(args)
@@ -355,6 +359,7 @@ def translate_repo(args: argparse.Namespace) -> int:
 
     candidates = find_candidate_files(args.repo_root)
     touched = []
+    failed = []
 
     for path in candidates:
         try:
@@ -381,9 +386,11 @@ def translate_repo(args: argparse.Namespace) -> int:
         translated = translate_file(args.api_key, rel, content)
         if translated is None:
             print(f"  ! skipped (translation failed): {rel}", file=sys.stderr)
+            failed.append(rel)
             continue
         if translated.strip() == "":
             print(f"  ! skipped (empty response): {rel}", file=sys.stderr)
+            failed.append(rel)
             continue
 
         ok, detail = structurally_intact(content, translated)
@@ -391,6 +398,7 @@ def translate_repo(args: argparse.Namespace) -> int:
             print(f"  ! skipped (structural mismatch, likely corrupted syntax) {rel}: {detail}",
                   file=sys.stderr)
             print(f"    file left untouched — will retry on next run", file=sys.stderr)
+            failed.append(rel)
             continue
 
         with open(path, "w", encoding="utf-8") as f:
@@ -405,6 +413,9 @@ def translate_repo(args: argparse.Namespace) -> int:
     if gh_output:
         with open(gh_output, "a", encoding="utf-8") as f:
             f.write(f"translated_count={len(touched)}\n")
+    if failed and args.strict:
+        print(f"::error::{len(failed)} file(s) could not be translated: {', '.join(failed)}")
+        return 1
     return 0
 
 

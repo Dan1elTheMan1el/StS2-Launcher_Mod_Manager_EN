@@ -11,6 +11,25 @@ on:
       tag:
         description: "Tag to translate (defaults to latest release if omitted)"
         required: false
+  # Called by sync-upstream.yml for new upstream releases.
+  workflow_call:
+    inputs:
+      tag:
+        description: "Version being released, e.g. v0.4.3"
+        type: string
+        required: true
+      ref:
+        description: "What to check out and translate"
+        type: string
+        required: true
+      release_tag:
+        description: "Tag of the release to publish"
+        type: string
+        required: true
+      upstream_repo:
+        description: "Take the release notes from this repo's release of the same tag"
+        type: string
+        required: true
 
 permissions:
   contents: write
@@ -21,26 +40,29 @@ jobs:
     outputs:
       changed: ${{ steps.commit.outputs.changed }}
       published: ${{ steps.publish.outcome == 'success' }}
-      source_ref: ${{ steps.ref.outputs.ref }}
-      release_tag: "${{ steps.ref.outputs.ref }}-en"
+      source_ref: ${{ steps.ref.outputs.tag }}
+      release_tag: ${{ steps.ref.outputs.release_tag }}
       release_url: ${{ steps.publish.outputs.url }}
       # What the build job compiles: the translated branch if anything was
       # translated, otherwise the original ref.
       build_ref: >-
         ${{ steps.commit.outputs.changed == 'true'
-            && format('translate/{0}', steps.ref.outputs.ref)
+            && format('translate/{0}', steps.ref.outputs.tag)
             || steps.ref.outputs.ref }}
     steps:
+      # ref = what to check out, tag = label for the translate/ branch.
       - name: Determine ref
         id: ref
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name || 'main' }}
+          REF: ${{ inputs.ref }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            echo "ref=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          elif [ -n "${{ github.event.release.tag_name }}" ]; then
-            echo "ref=${{ github.event.release.tag_name }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=main" >> "$GITHUB_OUTPUT"
-          fi
+          {
+            echo "tag=$TAG"
+            echo "ref=${REF:-$TAG}"
+            echo "release_tag=${RELEASE_TAG:-$TAG-en}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
         uses: actions/checkout@v4
@@ -57,7 +79,7 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          python3 scripts/translate_korean.py --repo-root .
+          python3 scripts/translate_korean.py --repo-root . --strict
 
       - name: Commit translated strings
         id: commit
@@ -65,26 +87,37 @@ jobs:
           git config user.name "translation-bot"
           git config user.email "translation-bot@users.noreply.github.com"
           if [ -n "$(git status --porcelain)" ]; then
-            git checkout -b "translate/${{ steps.ref.outputs.ref }}"
+            git checkout -b "translate/${{ steps.ref.outputs.tag }}"
             git add -A
-            git commit -m "Auto-translate Korean strings to English for ${{ steps.ref.outputs.ref }}"
-            git push origin "translate/${{ steps.ref.outputs.ref }}" --force
+            git commit -m "Auto-translate Korean strings to English for ${{ steps.ref.outputs.tag }}"
+            git push origin "translate/${{ steps.ref.outputs.tag }}" --force
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
       # Release notes are translated even if no code files changed (e.g. a
-      # release with only doc/text changes) — gated on this being a real
-      # `release` event, since workflow_dispatch runs have no release body.
+      # release with only doc/text changes). Manual runs have no release body.
       - name: Translate release notes/title
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || inputs.upstream_repo
         env:
+          GH_TOKEN: ${{ github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           RELEASE_BODY: ${{ github.event.release.body }}
           RELEASE_NAME: ${{ github.event.release.name }}
+          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+          TAG: ${{ steps.ref.outputs.tag }}
         run: |
+          if [ -n "$UPSTREAM_REPO" ]; then
+            gh api "repos/$UPSTREAM_REPO/releases/tags/$TAG" > "$RUNNER_TEMP/rel.json"
+            RELEASE_BODY=$(jq -r '.body // ""' "$RUNNER_TEMP/rel.json")
+            # The title is prefixed with the tag again below.
+            RELEASE_NAME=$(jq -r --arg t "$TAG" '.name // "" | ltrimstr($t) | sub("^[\\s—–:-]+"; "")' "$RUNNER_TEMP/rel.json")
+          fi
           python3 scripts/translate_korean.py --translate-release
+          if [ -n "$UPSTREAM_REPO" ]; then
+            printf '\n\n---\nTranslated from https://github.com/%s/releases/tag/%s\n' "$UPSTREAM_REPO" "$TAG" >> translated_notes.md
+          fi
 
       - name: Ensure release-notes files exist
         id: notes
@@ -93,17 +126,30 @@ jobs:
           touch translated_notes.md translated_title.txt
           {
             echo "title<<EOF"
-            cat translated_title.txt
+            tr '\n' ' ' < translated_title.txt
+            echo
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
+      # A retry after a failed build must not keep the failed attempt's tag.
+      - name: Remove unfinished release from an earlier attempt
+        if: inputs.release_tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ref.outputs.release_tag }}
+        run: |
+          PRE=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease 2>/dev/null || true)
+          if [ "$PRE" = true ]; then
+            gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          fi
+
       - name: Publish translated pre-release
-        if: steps.commit.outputs.changed == 'true' || github.event_name == 'release'
+        if: steps.commit.outputs.changed == 'true' || github.event_name == 'release' || inputs.release_tag
         id: publish
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "${{ steps.ref.outputs.ref }}-en"
-          name: "[NEEDS BUILD] ${{ steps.ref.outputs.ref }}${{ steps.notes.outputs.title && format(' — {0}', steps.notes.outputs.title) || '' }}"
+          tag_name: ${{ steps.ref.outputs.release_tag }}
+          name: "[NEEDS BUILD] ${{ steps.ref.outputs.tag }}${{ steps.notes.outputs.title && format(' — {0}', steps.notes.outputs.title) || '' }}"
           body_path: translated_notes.md
           # prerelease keeps this out of "latest" so update-watchers like
           # Obtainium (which ignores prereleases by default) don't offer it
@@ -111,7 +157,7 @@ jobs:
           prerelease: true
           target_commitish: >-
             ${{ steps.commit.outputs.changed == 'true'
-                && format('translate/{0}', steps.ref.outputs.ref)
+                && format('translate/{0}', steps.ref.outputs.tag)
                 || steps.ref.outputs.ref }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -155,10 +201,12 @@ jobs:
 
   notify:
     needs: [translate, build]
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: main
           sparse-checkout: scripts
       - name: Notify Discord
         env:
@@ -166,4 +214,7 @@ jobs:
           RELEASE_URL: ${{ needs.translate.outputs.release_url }}
           RELEASE_TAG: ${{ needs.translate.outputs.release_tag }}
           SOURCE_TAG: ${{ needs.translate.outputs.source_ref }}
+          TRANSLATE_RESULT: ${{ needs.translate.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/notify_discord.py

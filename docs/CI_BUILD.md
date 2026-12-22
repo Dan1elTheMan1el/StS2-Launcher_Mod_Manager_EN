@@ -62,7 +62,8 @@ force-pushes a fresh single commit and leaves the key and secrets alone.
 |---|---|---|
 | Push to `main` | `Build APK` | APK uploaded as a workflow artifact, for testing |
 | Actions tab → Build APK → Run workflow | `Build APK` | Same. Set `release_tag` to attach the APK to an existing release and publish it |
-| You publish a release (e.g. after syncing an upstream tag) | `Translate release and re-publish` | translate → `translate/<tag>` branch → `<tag>-en` prerelease → **build** → APK attached, release un-prereleased and marked latest → `translate/<tag>` merged into `main` → Discord notification |
+| Every 6 hours, or Actions tab → Sync upstream release | `Sync upstream release` | If upstream's latest release isn't published here: merge into `main` → translate → build → release under the same tag (e.g. `v0.4.3`) → Discord notification |
+| You publish a release by hand | `Translate release and re-publish` | translate → `translate/<tag>` branch → `<tag>-en` prerelease → **build** → APK attached, release un-prereleased and marked latest → `translate/<tag>` merged into `main` → Discord notification |
 
 This replaces `scripts/finish_release.py`, which still works for a manual
 local build.
@@ -74,6 +75,13 @@ can replace each other on a device.
 
 ## Things to know
 
+- When upstream edits a line this fork has translated, the merge takes
+  upstream's line and the translation pass translates it again. A fork edit in
+  that same hunk is lost, so check the run summary for the list of files.
+- If any file can't be translated, or the build fails, nothing is published
+  as a full release. Discord gets a message and the next scheduled run retries.
+- An upstream update that needs a newer `sts2.dll` fails at the build step
+  until `setup_private_deps.sh` is re-run.
 - If upstream hasn't published a release for this exact version, the
   natives come from upstream's **latest** release and the run logs a warning.
 - If `libfmod.so` isn't FMOD 2.03.13, the run logs a warning (issue #78).
