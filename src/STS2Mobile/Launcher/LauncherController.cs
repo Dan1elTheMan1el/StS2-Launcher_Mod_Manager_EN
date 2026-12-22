@@ -648,7 +648,7 @@ public class LauncherController
     }
 
     private const string ReleasesPageUrl =
-        "https://github.com/iunius612/StS2-Launcher_Mod_Manager/releases/latest";
+        "https://github.com/Dan1elTheMan1el/StS2-Launcher_Mod_Manager_EN/releases/latest";
 
     private async void OnCheckLauncherUpdatePressed() =>
         await RunLauncherUpdateCheck(showLatestDialog: true);

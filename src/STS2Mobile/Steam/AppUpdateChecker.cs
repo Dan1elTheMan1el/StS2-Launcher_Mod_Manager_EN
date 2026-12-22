@@ -10,7 +10,7 @@ namespace STS2Mobile.Steam;
 public static class AppUpdateChecker
 {
     private const string ReleasesUrl =
-        "https://api.github.com/repos/iunius612/StS2-Launcher_Mod_Manager/releases/latest";
+        "https://api.github.com/repos/Dan1elTheMan1el/StS2-Launcher_Mod_Manager_EN/releases/latest";
 
     public static async Task<AppUpdateResult> CheckAsync()
     {
