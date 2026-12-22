@@ -18,7 +18,7 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/**"]
     paths-ignore: ["docs/**", "**/*.md"]
   workflow_dispatch:
     inputs:
